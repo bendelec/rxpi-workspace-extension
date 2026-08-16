@@ -1,0 +1,11 @@
+{
+  "name": "pi-workspace",
+  "version": "1.0.0",
+  "description": "Unified workspace orchestrator for pi — discover parent-directory prompts and dispatch subagent tasks with per-prompt model binding",
+  "keywords": ["pi-package", "pi-extension"],
+  "author": "",
+  "license": "MIT",
+  "pi": {
+    "extensions": ["./index.ts"]
+  }
+}
