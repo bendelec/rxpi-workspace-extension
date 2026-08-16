@@ -5,6 +5,7 @@ import {
   readFileSync,
   statSync,
   existsSync,
+  readlinkSync,
 } from "node:fs";
 import { dirname, join, resolve, basename, extname } from "node:path";
 import { homedir } from "node:os";
@@ -102,11 +103,35 @@ function parentDir(parentPi: string, name: string) {
 }
 
 /**
- * Run children with the same pi variant as their parent. `PI_EXECUTABLE` is
- * set by reflective-pi at startup; argv[1] is the current CLI entrypoint for
- * other variants. Plain pi is only an unreachable-in-normal-operation fallback.
+ * Run children with the same pi variant as their parent.
+ *
+ * Candidate chain:
+ *  1. PI_EXECUTABLE — set by some launchers (reflective-pi).
+ *  2. argv[1] — the real entry script for node-based installs.
+ *  3. /proc/self/exe — the real binary for bun-compiled builds, whose argv[1]
+ *     is a virtual in-bundle path (e.g. "\/$bunfs\/root\/pi") that cannot be
+ *     spawned; readlink resolves it to the actual executable.
+ *  4. argv[0] — the invocation path, when it is a real file.
+ *
+ * Plain "pi" is only the last-resort fallback (resolved via PATH).
  */
 function parentExecutable(): string {
+  const candidates = [
+    process.env.PI_EXECUTABLE,
+    process.argv[1],
+    "/proc/self/exe",
+    process.argv[0],
+  ];
+  for (const candidate of candidates) {
+    if (!candidate || candidate.includes("$bunfs")) continue;
+    try {
+      const resolved =
+        candidate === "/proc/self/exe" ? readlinkSync(candidate) : candidate;
+      if (exists(resolved)) return resolved;
+    } catch {
+      // unreadable or nonexistent — try the next candidate
+    }
+  }
   return process.env.PI_EXECUTABLE || process.argv[1] || "pi";
 }
 

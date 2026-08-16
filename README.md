@@ -145,7 +145,10 @@ What happens:
 3. The optional `thinking:` override is resolved; absent an override, the parent session's effective level is used
 4. YAML frontmatter is stripped, `$@` is replaced with the task
 5. A child process is spawned using the same pi variant as the parent session
-   (`r-pi`, `s-pi`, or `pi`):
+   (`r-pi`, `s-pi`, or `pi`). The executable is resolved via
+   `PI_EXECUTABLE` → `argv[1]` → `/proc/self/exe` → `argv[0]`, so bun-compiled
+   builds (whose `argv[1]` is an in-bundle virtual path like `/$bunfs/root/pi`)
+   spawn correctly too:
    ```
    <parent-pi> --model <resolved-model> --thinking <resolved-level> --system-prompt <prompt-body> --no-extensions --print <task>
    ```
