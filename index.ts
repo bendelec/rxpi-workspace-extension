@@ -1,4 +1,4 @@
-import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
+import type { ExtensionAPI, ExtensionContext, ExtensionUIContext } from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
 import { spawn } from "node:child_process";
 import {
@@ -9,6 +9,8 @@ import {
 } from "node:fs";
 import { dirname, join, resolve, basename, extname } from "node:path";
 import { homedir } from "node:os";
+import { randomUUID } from "node:crypto";
+import { parseTemplateSampling, registerSessionSampling, TEMPLATE_SAMPLING_ENV, type SamplingSettings } from "./sampling.ts";
 
 // ── Types ──────────────────────────────────────────────────────────────
 
@@ -110,10 +112,15 @@ function parentDir(parentPi: string, name: string) {
  *  2. argv[1] — the real entry script for node-based installs.
  *  3. /proc/self/exe — the real binary for bun-compiled builds, whose argv[1]
  *     is a virtual in-bundle path (e.g. "\/$bunfs\/root\/pi") that cannot be
- *     spawned; readlink resolves it to the actual executable.
+ *     spawned; readlink resolves it to the actual executable. If the binary
+ *     was relinked (unlink+replace) after this process started, readlink
+ *     reports "<path> (deleted)" — the path itself then holds the new,
+ *     spawnable binary, so the suffix is dropped and the path is used.
  *  4. argv[0] — the invocation path, when it is a real file.
  *
- * Plain "pi" is only the last-resort fallback (resolved via PATH).
+ * The last-resort fallback only returns a candidate that is a real, existing
+ * file — never a $bunfs virtual path (spawning those fails with ENOENT).
+ * Plain "pi" (resolved via PATH) is the final fallback.
  */
 function parentExecutable(): string {
   const candidates = [
@@ -125,40 +132,66 @@ function parentExecutable(): string {
   for (const candidate of candidates) {
     if (!candidate || candidate.includes("$bunfs")) continue;
     try {
-      const resolved =
+      let resolved =
         candidate === "/proc/self/exe" ? readlinkSync(candidate) : candidate;
+      if (resolved.endsWith(" (deleted)")) {
+        resolved = resolved.slice(0, -10);
+      }
       if (exists(resolved)) return resolved;
     } catch {
       // unreadable or nonexistent — try the next candidate
     }
   }
-  return process.env.PI_EXECUTABLE || process.argv[1] || "pi";
+  const last = process.env.PI_EXECUTABLE || process.argv[1] || process.argv[0];
+  if (last && !last.includes("$bunfs") && exists(last)) return last;
+  return "pi";
 }
+
+/**
+ * Resolve once at module load. A binary relink while this session runs breaks
+ * lazy re-derivation: /proc/self/exe gains " (deleted)" and bun's execPath
+ * falls back to the virtual $bunfs path. The captured value keeps pointing
+ * at the real install path (which the relink refreshed), so spawns survive.
+ */
+const PARENT_EXECUTABLE = parentExecutable();
 
 // ── Semaphore ──────────────────────────────────────────────────────────
 
 class Semaphore {
   private running = 0;
-  private queue: (() => void)[] = [];
+  private queue: { grant: () => void; onAbort: () => void }[] = [];
   constructor(private max: number) {}
 
-  async acquire(): Promise<void> {
+  async acquire(signal?: AbortSignal): Promise<void> {
+    if (signal?.aborted) throw new Error("Cancelled while waiting for a subagent slot");
     if (this.running < this.max) {
       this.running++;
       return;
     }
-    return new Promise((resolve) => {
-      this.queue.push(() => {
-        this.running++;
-        resolve();
-      });
+    return new Promise((resolve, reject) => {
+      const entry = {
+        grant: () => {
+          signal?.removeEventListener("abort", entry.onAbort);
+          this.running++;
+          resolve();
+        },
+        onAbort: () => {
+          const index = this.queue.indexOf(entry);
+          if (index < 0) return;
+          this.queue.splice(index, 1);
+          reject(new Error("Cancelled while waiting for a subagent slot"));
+        },
+      };
+      this.queue.push(entry);
+      signal?.addEventListener("abort", entry.onAbort, { once: true });
+      if (signal?.aborted) entry.onAbort();
     });
   }
 
   release(): void {
     this.running--;
     const next = this.queue.shift();
-    if (next) next();
+    next?.grant();
   }
 }
 
@@ -199,7 +232,7 @@ function discoverPrompts(pi: ExtensionAPI): PromptMeta[] {
 
 function parseThinkingLevel(value: string | undefined, path: string): ThinkingLevel | undefined {
   if (!value) return undefined;
-  const level = value.toLowerCase() as ThinkingLevel;
+  const level = value.replace(/\s+#.*$/, "").trim().toLowerCase() as ThinkingLevel;
   if (THINKING_LEVELS.has(level)) return level;
   throw new Error(`Invalid thinking level "${value}" in ${path}. Use: ${[...THINKING_LEVELS].join(", ")}.`);
 }
@@ -238,6 +271,7 @@ function getProviderExtension(model: string): string | undefined {
 function runSubagent(
   model: string,
   thinking: ThinkingLevel | undefined,
+  sampling: SamplingSettings | undefined,
   promptBody: string,
   task: string,
   cwd: string,
@@ -263,20 +297,32 @@ function runSubagent(
       args.splice(noExtIdx, 0, "--extension", providerExt);
     }
 
-    const env = {
+    if (sampling) {
+      const noExtIdx = args.indexOf("--no-extensions");
+      args.splice(noExtIdx, 0, "--extension", join(EXT_DIR, "sampling-child.ts"));
+    }
+
+    const env: NodeJS.ProcessEnv = {
       ...process.env,
       PI_SUBAGENT_DEPTH: String(depth),
     };
+    // A child that delegates again must not inherit its parent's prompt settings.
+    delete env[TEMPLATE_SAMPLING_ENV];
+    if (sampling) env[TEMPLATE_SAMPLING_ENV] = JSON.stringify(sampling);
 
-    const child = spawn(parentExecutable(), args, {
+    const child = spawn(PARENT_EXECUTABLE, args, {
       cwd,
       env,
       stdio: ["ignore", "pipe", "pipe"],
+      detached: process.platform !== "win32",
     });
 
     let stdout = "";
     let stderr = "";
     let killed = false;
+    let closed = false;
+    let spawnError: string | undefined;
+    let killTimer: ReturnType<typeof setTimeout> | undefined;
 
     child.stdout.on("data", (chunk: Buffer) => {
       stdout += chunk.toString();
@@ -286,44 +332,56 @@ function runSubagent(
       stderr += chunk.toString();
     });
 
+    const killProcess = (sig: NodeJS.Signals) => {
+      if (!child.pid) return;
+      try {
+        if (process.platform === "win32") child.kill(sig);
+        else process.kill(-child.pid, sig);
+      } catch {
+        // Process already exited.
+      }
+    };
+    const abort = () => {
+      if (killed || closed) return;
+      killed = true;
+      killProcess("SIGTERM");
+      killTimer = setTimeout(() => {
+        if (!closed) killProcess("SIGKILL");
+      }, 3000);
+      killTimer.unref();
+    };
+
+    child.on("error", (err) => {
+      spawnError = `Failed to spawn subagent: ${err.message}`;
+    });
     child.on("close", (code) => {
+      closed = true;
+      if (killTimer) clearTimeout(killTimer);
+      signal?.removeEventListener("abort", abort);
       resolve({
         stdout: stdout.trim(),
-        stderr: stderr.trim(),
+        stderr: spawnError ?? stderr.trim(),
         exitCode: code ?? (killed ? 130 : 1),
         killed,
       });
     });
 
-    child.on("error", (err) => {
-      resolve({
-        stdout: "",
-        stderr: `Failed to spawn subagent: ${err.message}`,
-        exitCode: 1,
-        killed: false,
-      });
-    });
-
-    // Handle abort signal (user pressed Escape)
-    if (signal) {
-      const kill = () => {
-        if (killed) return;
-        killed = true;
-        child.kill("SIGTERM");
-        setTimeout(() => !child.killed && child.kill("SIGKILL"), 3000);
-      };
-      if (signal.aborted) kill();
-      else signal.addEventListener("abort", kill, { once: true });
-    }
+    if (signal?.aborted) abort();
+    else signal?.addEventListener("abort", abort, { once: true });
   });
 }
 
 // ── Main Extension ─────────────────────────────────────────────────────
 
 export default function (pi: ExtensionAPI) {
+  registerSessionSampling(pi);
   const depth = parseInt(process.env.PI_SUBAGENT_DEPTH ?? "0", 10);
   const config = loadConfig();
-  const semaphore = new Semaphore(config.maxParallel ?? DEFAULT_MAX_PARALLEL);
+  const maxParallel =
+    typeof config.maxParallel === "number" && Number.isSafeInteger(config.maxParallel) && config.maxParallel > 0
+      ? config.maxParallel
+      : DEFAULT_MAX_PARALLEL;
+  const semaphore = new Semaphore(maxParallel);
 
   // ── Parent workspace resource discovery ────────────────────────────
   const parentPi = parentPiDir();
@@ -357,6 +415,141 @@ export default function (pi: ExtensionAPI) {
     return promptCache;
   };
 
+  const parameters = Type.Object({
+    prompt: Type.String({
+      description:
+        "Name of the prompt template to run (e.g. scout, draft, qa) — available templates live in .pi/prompts in the project and its parents",
+    }),
+    task: Type.String({
+      description: "The task description / argument to pass to the subagent prompt",
+    }),
+  });
+
+  type PreparedTask = {
+    prompt: PromptMeta;
+    model: string;
+    thinking: ThinkingLevel | undefined;
+    sampling: SamplingSettings | undefined;
+    promptBody: string;
+    task: string;
+  };
+  const prepareTask = (
+    promptName: string,
+    task: string,
+    ctx: ExtensionContext,
+  ): { ok: true; prepared: PreparedTask } | { ok: false; error: string; code: string } => {
+    const prompts = getPrompts();
+    const name = promptName.trim();
+    const argument = task.trim();
+    const prompt = prompts.find((p) => p.name === name || p.name === `/${name}`);
+    if (!prompt) {
+      return {
+        ok: false,
+        error: `Unknown prompt: "${name}". Available prompts: ${prompts.map((p) => p.name).join(", ") || "(none discovered)"}`,
+        code: "unknown_prompt",
+      };
+    }
+
+    const parentModel = ctx.model ? `${ctx.model.provider}/${ctx.model.id}` : undefined;
+    let model: string;
+    try {
+      model = resolveModel(prompt, config, parentModel);
+    } catch (err) {
+      return { ok: false, error: `Error: ${err instanceof Error ? err.message : String(err)}`, code: "no_model" };
+    }
+    let thinking: ThinkingLevel | undefined;
+    try {
+      thinking = parseThinkingLevel(prompt.thinking, prompt.path) ?? (ctx.thinkingLevel as ThinkingLevel | undefined);
+    } catch (err) {
+      return { ok: false, error: `Error: ${err instanceof Error ? err.message : String(err)}`, code: "invalid_thinking" };
+    }
+    const { meta, body } = parseFrontmatter(readFileSync(prompt.path, "utf-8"));
+    let sampling: SamplingSettings | undefined;
+    try {
+      sampling = parseTemplateSampling(meta, prompt.path);
+      if (sampling) {
+        const slash = model.indexOf("/");
+        const selected = slash > 0 ? ctx.modelRegistry.find(model.slice(0, slash), model.slice(slash + 1)) : undefined;
+        if (!selected) throw new Error(`Cannot resolve model ${model} to validate prompt sampling settings.`);
+        if (selected.api !== "openai-completions") {
+          throw new Error(`Prompt sampling requires an openai-completions model; ${model} uses ${selected.api}.`);
+        }
+      }
+    } catch (err) {
+      return { ok: false, error: `Error: ${err instanceof Error ? err.message : String(err)}`, code: "invalid_sampling" };
+    }
+    return {
+      ok: true,
+      prepared: { prompt, model, thinking, sampling, promptBody: body.replace(/\$@/g, argument), task: argument },
+    };
+  };
+
+  type JobState = "queued" | "running" | "cancelling" | "completed" | "failed" | "cancelled" | "delivery_failed";
+  type Job = {
+    id: string;
+    prompt: string;
+    model: string;
+    state: JobState;
+    controller: AbortController;
+    result?: string;
+  };
+  const jobs = new Map<string, Job>();
+  let sessionActive = false;
+  let sessionUI: ExtensionUIContext | undefined;
+  const updateStatus = () => {
+    if (!sessionActive || !sessionUI) return;
+    const active = [...jobs.values()].filter((j) => j.state === "running" || j.state === "cancelling").length;
+    const queued = [...jobs.values()].filter((j) => j.state === "queued").length;
+    sessionUI.setStatus("workspace-subagents", active + queued ? `subagents ${active}/${maxParallel}${queued ? ` +${queued} queued` : ""}` : undefined);
+  };
+
+  pi.on("session_start", async (_event, ctx) => {
+    sessionActive = true;
+    sessionUI = ctx.ui;
+    updateStatus();
+  });
+  pi.on("session_shutdown", async () => {
+    sessionActive = false;
+    sessionUI?.setStatus("workspace-subagents", undefined);
+    sessionUI = undefined;
+    for (const job of jobs.values()) job.controller.abort();
+    jobs.clear();
+  });
+
+  pi.registerCommand("subagents", {
+    description: "List async subagents, show results, or cancel: /subagents [show|cancel] <id>",
+    handler: async (args, ctx) => {
+      const command = args.trim();
+      if (command.startsWith("show ")) {
+        const id = command.slice("show ".length).trim();
+        const job = jobs.get(id);
+        ctx.ui.notify(job?.result ?? `No result available for subagent ${id}`, job?.result ? "info" : "warning");
+      } else if (command.startsWith("cancel ")) {
+        const id = command.slice("cancel ".length).trim();
+        const job = jobs.get(id);
+        if (!job) {
+          ctx.ui.notify(`Unknown subagent job: ${id}`, "warning");
+        } else if (job.state === "queued" || job.state === "running") {
+          job.state = "cancelling";
+          job.controller.abort();
+          updateStatus();
+          ctx.ui.notify(`Cancellation requested for subagent ${id}`, "info");
+        } else {
+          ctx.ui.notify(`Subagent ${id} is already ${job.state}`, "info");
+        }
+      } else if (command) {
+        ctx.ui.notify("Usage: /subagents [show <id> | cancel <id>]", "warning");
+      } else {
+        ctx.ui.notify(
+          jobs.size
+            ? [...jobs.values()].map((j) => `${j.id}  ${j.state}  ${j.prompt} (${j.model})`).join("\n")
+            : "No async subagents in this session",
+          "info",
+        );
+      }
+    },
+  });
+
   // ── Register the run tool ──────────────────────────────────────────
   pi.registerTool({
     name: "run",
@@ -369,70 +562,15 @@ export default function (pi: ExtensionAPI) {
       "Use the right model per task: a small fast model is cheaper and often better at routine work like summarization (big models overcomplicate); save strong models for architecture/design.",
       "run templates bind their own model; when creating a new template, pick a fitting model on your current provider, or ask the user.",
       "Keep each run task focused — one chapter, one module, one review pass; don't batch unrelated work.",
-      "Call multiple independent runs in a SINGLE response so they execute in parallel — more work in the same time.",
+      "Call multiple independent synchronous runs in a SINGLE response so they execute in parallel. Use run_async for longer independent work while you continue in the main session.",
     ],
-    parameters: Type.Object({
-      prompt: Type.String({
-        description:
-          "Name of the prompt template to run (e.g. scout, draft, qa) — available templates live in .pi/prompts in the project and its parents",
-      }),
-      task: Type.String({
-        description:
-          "The task description / argument to pass to the subagent prompt",
-      }),
-    }),
+    parameters,
     async execute(_toolCallId, params, signal, onUpdate, ctx) {
-      const prompts = getPrompts();
-      const promptName = params.prompt.trim();
-      const task = params.task.trim();
-
-      // Resolve the prompt
-      const prompt = prompts.find(
-        (p) => p.name === promptName || p.name === `/${promptName}`,
-      );
-
-      if (!prompt) {
-        const available = prompts.map((p) => p.name).join(", ");
-        return {
-          content: [
-            {
-              type: "text" as const,
-              text: `Unknown prompt: "${promptName}". Available prompts: ${available || "(none discovered)"}`,
-            },
-          ],
-          details: { error: "unknown_prompt" },
-        };
+      const taskResult = prepareTask(params.prompt, params.task, ctx);
+      if (!taskResult.ok) {
+        return { content: [{ type: "text" as const, text: taskResult.error }], details: { error: taskResult.code } };
       }
-
-      // Resolve the model
-      const parentModel = ctx.model
-        ? `${ctx.model.provider}/${ctx.model.id}`
-        : undefined;
-      let model: string;
-      try {
-        model = resolveModel(prompt, config, parentModel);
-      } catch (err: any) {
-        return {
-          content: [{ type: "text" as const, text: `Error: ${err.message}` }],
-          details: { error: "no_model" },
-        };
-      }
-
-      let thinking: ThinkingLevel | undefined;
-      try {
-        thinking = parseThinkingLevel(prompt.thinking, prompt.path) ?? (ctx.thinkingLevel as ThinkingLevel | undefined);
-      } catch (err: any) {
-        return {
-          content: [{ type: "text" as const, text: `Error: ${err.message}` }],
-          details: { error: "invalid_thinking" },
-        };
-      }
-
-      // Read and process the prompt file
-      const fileContent = readFileSync(prompt.path, "utf-8");
-      const { body } = parseFrontmatter(fileContent);
-      const promptBody = body.replace(/\$@/g, task);
-
+      const { prompt, model, thinking, sampling, promptBody, task } = taskResult.prepared;
       onUpdate?.({
         content: [
           {
@@ -440,15 +578,23 @@ export default function (pi: ExtensionAPI) {
             text: `Running "${prompt.name}" with model ${model} (thinking: ${thinking ?? "default"})...`,
           },
         ],
+        details: { prompt: prompt.name, model, thinking },
       });
 
-      // Acquire concurrency slot
-      await semaphore.acquire();
+      try {
+        await semaphore.acquire(signal);
+      } catch {
+        return {
+          content: [{ type: "text" as const, text: `Subagent "${prompt.name}" was cancelled while queued.` }],
+          details: { prompt: prompt.name, model, thinking, killed: true },
+        };
+      }
 
       try {
         const result = await runSubagent(
           model,
           thinking,
+          sampling,
           promptBody,
           task,
           ctx.cwd,
@@ -508,6 +654,99 @@ export default function (pi: ExtensionAPI) {
       } finally {
         semaphore.release();
       }
+    },
+  });
+
+  pi.registerTool({
+    name: "run_async",
+    label: "Start Async Subagent",
+    description: `Start a named workspace prompt template in a background subagent and immediately return a job ID. Its result is delivered automatically at the next safe turn, or starts a turn if idle. Share the ${maxParallel} subagent slots with run; use run when the result is needed before continuing. Depth level: ${depth + 1}/${MAX_DEPTH}.`,
+    promptSnippet: "Start independent long-running subagent work without blocking the main session",
+    promptGuidelines: [
+      "Use run_async for independent, bounded tasks while you continue other work. Results arrive automatically; do not poll or redo the same task.",
+      "Give concurrent subagents separate file scopes to avoid conflicting edits. Use synchronous run when you need the answer to proceed.",
+    ],
+    parameters,
+    async execute(_toolCallId, params, _signal, _onUpdate, ctx) {
+      const taskResult = prepareTask(params.prompt, params.task, ctx);
+      if (!taskResult.ok) {
+        return { content: [{ type: "text" as const, text: taskResult.error }], details: { error: taskResult.code } };
+      }
+      const prepared = taskResult.prepared;
+      let id = randomUUID().slice(0, 8);
+      while (jobs.has(id)) id = randomUUID().slice(0, 8);
+      const job: Job = {
+        id,
+        prompt: prepared.prompt.name,
+        model: prepared.model,
+        state: "queued",
+        controller: new AbortController(),
+      };
+      jobs.set(job.id, job);
+      updateStatus();
+
+      void (async () => {
+        let acquired = false;
+        let resultText: string;
+        try {
+          await semaphore.acquire(job.controller.signal);
+          acquired = true;
+          job.state = "running";
+          updateStatus();
+          const result = await runSubagent(
+            prepared.model,
+            prepared.thinking,
+            prepared.sampling,
+            prepared.promptBody,
+            prepared.task,
+            ctx.cwd,
+            depth + 1,
+            job.controller.signal,
+          );
+          if (job.controller.signal.aborted || result.killed) {
+            job.state = "cancelled";
+            resultText = `Async subagent ${job.id} ("${job.prompt}") was cancelled.\n\nPartial output:\n${result.stdout || "(none)"}`;
+          } else if (result.exitCode !== 0) {
+            job.state = "failed";
+            resultText = `Async subagent ${job.id} ("${job.prompt}") failed (exit ${result.exitCode}).\n\nSTDERR:\n${result.stderr || "(none)"}\n\nSTDOUT:\n${result.stdout || "(none)"}`;
+          } else {
+            job.state = "completed";
+            resultText = `Async subagent ${job.id} ("${job.prompt}") completed.\n\n${result.stdout || "(no output)"}`;
+          }
+        } catch (err) {
+          job.state = job.controller.signal.aborted ? "cancelled" : "failed";
+          resultText = `Async subagent ${job.id} ("${job.prompt}") ${job.state}: ${err instanceof Error ? err.message : String(err)}`;
+        } finally {
+          if (acquired) semaphore.release();
+        }
+
+        if (!sessionActive) return;
+        job.result = resultText;
+        updateStatus();
+        try {
+          pi.sendMessage(
+            {
+              customType: "workspace-subagent-result",
+              content: resultText,
+              display: true,
+              details: { jobId: job.id, prompt: job.prompt, model: job.model, state: job.state },
+            },
+            { triggerTurn: true, deliverAs: "steer" },
+          );
+        } catch (err) {
+          job.state = "delivery_failed";
+          sessionUI?.notify(
+            `Subagent ${job.id} finished, but result delivery failed: ${err instanceof Error ? err.message : String(err)}. Use /subagents show ${job.id}.`,
+            "error",
+          );
+          updateStatus();
+        }
+      })();
+
+      return {
+        content: [{ type: "text" as const, text: `Async subagent ${job.id} started: "${job.prompt}" (${job.model}). Continue working; its result will arrive automatically. Use /subagents to check or cancel it.` }],
+        details: { jobId: job.id, prompt: job.prompt, model: job.model },
+      };
     },
   });
 }

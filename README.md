@@ -6,7 +6,7 @@ Unified workspace orchestrator for [pi](https://github.com/earendil-works/pi-mon
 
 pi's built-in prompt templates (`/draft`, `/qa`, etc.) run in the **current session** with the **current model**. That means your orchestrator model (great at planning) also has to write prose, review code, or run tests — tasks that other models do better.
 
-**pi-workspace** decouples prompt execution from the main session. Each prompt becomes a subagent running as a separate `pi` process with its own model. The orchestrator delegates work via a `run` tool and gets results back.
+**pi-workspace** decouples prompt execution from the main session. Each prompt becomes a subagent running as a separate `pi` process with its own model. The orchestrator uses `run` when it needs the result before continuing, or `run_async` to keep working while a subagent runs.
 
 ### Before
 ```
@@ -39,11 +39,13 @@ You (DS V4 Pro) → run(prompt="draft", task="Chapter 3")  → GLM-5.2 writes pr
 └─────────────────────────────────────────────┘
 ```
 
-The extension does two things:
+The extension provides:
 
 1. **Resource discovery** (`resources_discover` event) — contributes the parent workspace's prompts, skills, and extensions so pi can find them.
 2. **SYSTEM.md fallback** (`before_agent_start` event) — uses the parent's SYSTEM.md when the project has none of its own.
-3. **`run` tool** — the orchestrator calls this to dispatch work to a named prompt-subagent.
+3. **`run` tool** — wait for a named prompt-subagent before continuing.
+4. **`run_async` tool** — start a named prompt-subagent, return a job ID immediately, and inject the result at the next safe turn.
+5. **Sampling controls** — `/sampling` adjusts the current interactive session; numeric prompt frontmatter binds sampling independently for each subagent.
 
 ## Installation
 
@@ -57,7 +59,7 @@ Then `/reload` in your pi session, or restart pi.
 
 ### Manual
 
-Copy `index.ts` and `config.json` to `~/.pi/agent/extensions/workspace/`.
+Copy the entire workspace extension directory (`index.ts`, `sampling.ts`, `sampling-child.ts`, `config.json`, and `package.json`) to `~/.pi/agent/extensions/workspace/`.
 
 ## Project structure
 
@@ -94,7 +96,14 @@ Each prompt file declares its model in YAML frontmatter:
 description: Draft narrative prose from outline beats
 argument-hint: "[chapter or scene]"
 model: venice/zai-org-glm-5-2
-thinking: low  # optional; otherwise inherit the parent session's effective level
+thinking: low
+# Optional; each field applies only to this prompt's subagent:
+temperature: 0.9
+top_p: 0.95
+top_k: 40
+frequency_penalty: 0.4
+presence_penalty: 0.1
+repetition_penalty: 1.1
 ---
 # Drafting Session
 
@@ -105,6 +114,10 @@ Write narrative prose for $@ .
 ```
 
 The `$@` placeholder is replaced with the task argument at runtime. Optional `thinking:` accepts `off`, `minimal`, `low`, `medium`, `high`, `xhigh`, or `max`. When omitted, the child inherits the parent session's effective thinking level.
+
+Optional sampling fields are numeric: `temperature` (0–2), `top_p` (>0–1), `top_k` (integer ≥0), `frequency_penalty` (−2–2), `presence_penalty` (−2–2; 0 = neutral), and `repetition_penalty` (>0–2; HF convention — 1 = neutral, above 1 penalizes repetition, below 1 encourages it). They require a resolved `openai-completions` model; invalid values or unsupported API types fail *before* launching the subagent. Unspecified fields retain the model/provider defaults. Not every OpenAI-compatible server accepts `top_k` or `frequency_penalty`—test the fields your provider supports. These settings belong to the prompt template, not the orchestrator's interactive session, and apply to both `run` and `run_async`.
+
+For interactive turns, `/sampling` shows or changes the current model's session-local settings, for example `/sampling temperature 0.8`, `/sampling top_p 0.9`, `/sampling top_k 40`, `/sampling frequency_penalty 0.5`, `/sampling top_p default` (unset one), and `/sampling reset` (unset all for the current model). These settings survive `/reload` and `--resume` in the same session but do not change global defaults or new/forked sessions. Interactive settings never leak into template subagents; a template without sampling frontmatter uses its own model/provider defaults.
 
 ### config.json
 
@@ -122,7 +135,7 @@ Optional per-prompt model overrides (useful for A/B testing models without editi
 
 ## Model resolution
 
-For each `run` call, the model is resolved in this order:
+For each `run` or `run_async` call, the model is resolved in this order:
 
 1. **Prompt file frontmatter** — `model:` field in the YAML header
 2. **config.json** — `models` mapping
@@ -143,19 +156,37 @@ What happens:
 1. The prompt file is located from pi's discovered prompts
 2. The model is resolved from frontmatter, config, or inheritance
 3. The optional `thinking:` override is resolved; absent an override, the parent session's effective level is used
-4. YAML frontmatter is stripped, `$@` is replaced with the task
-5. A child process is spawned using the same pi variant as the parent session
+4. Optional sampling frontmatter is validated for the resolved model; it is not inherited from `/sampling` in the parent session
+5. YAML frontmatter is stripped, `$@` is replaced with the task
+6. A child process is spawned using the same pi variant as the parent session
    (`r-pi`, `s-pi`, or `pi`). The executable is resolved via
    `PI_EXECUTABLE` → `argv[1]` → `/proc/self/exe` → `argv[0]`, so bun-compiled
    builds (whose `argv[1]` is an in-bundle virtual path like `/$bunfs/root/pi`)
    spawn correctly too:
    ```
-   <parent-pi> --model <resolved-model> --thinking <resolved-level> --system-prompt <prompt-body> --no-extensions --print <task>
+   <parent-pi> --model <resolved-model> --thinking <resolved-level> --system-prompt <prompt-body> [--extension sampling-child.ts] --no-extensions --print <task>
    ```
-6. The child runs to completion — **no timeout**
-7. stdout is returned to the orchestrator as the tool result
+7. The child runs to completion — **no extension-level timeout**
+8. stdout is returned to the orchestrator as the tool result
 
-Provider-specific extensions (e.g. lemonade) are auto-injected into the child process when needed.
+Provider-specific extensions (e.g. lemonade) are auto-injected into the child process when needed. A template with sampling settings also loads the workspace's minimal `sampling-child.ts` with explicit `--extension`, even though normal extension discovery remains disabled by `--no-extensions`. This helper changes ordinary OpenAI-compatible chat requests; it does not load the parent's `/sampling` state or other workspace tools. In the current Pi request path, standalone summarization, context cleanup, and manual compaction do not invoke this provider hook.
+
+
+## Asynchronous subagents
+
+Use `run_async(prompt="implementation", task="Implement module A; do not modify module B")` when the main session can continue independent work. It returns a job ID immediately. The child shares the same configurable `maxParallel` limit as `run`; excess jobs wait in a cancellable queue. Give concurrently editing subagents non-overlapping file scopes.
+
+When the child finishes (success, failure, or cancellation), the extension sends a custom message with `deliverAs: "steer"` and `triggerTurn: true`. If the main agent is busy, Pi delivers it at the next safe turn; if idle, Pi starts a turn. The model does not need to poll. The complete result remains available during the session by job ID.
+
+- `/subagents` lists queued, running, and completed jobs.
+- `/subagents show <id>` displays a completed job's result again.
+- `/subagents cancel <id>` cancels a queued or running job, including its child process tree on Unix.
+
+A short `subagents 1/2` indicator occupies an extension-status line in the footer only while jobs are active; queued jobs appear as `+N queued`. The indicator disappears when no jobs are active.
+
+Jobs belong to the current session runtime. Exiting, switching sessions, or `/reload` aborts them and suppresses further delivery. They do not survive a restart. Aborting an unrelated main-agent turn (Escape) does **not** abort an async job; use `/subagents cancel <id>`.
+
+Use synchronous `run` for a short task or whenever its result is needed before the main session can proceed.
 
 ## Guidance injected into the system prompt
 
@@ -163,7 +194,7 @@ The tool registers a `description`, a `promptSnippet` (one-liner in `Available t
 
 1. **Context management** — offload context-heavy work (scouting files, summarizing, drafting, reviewing) to subagents instead of doing it all yourself.
 2. **Right model per task** — small fast models are cheaper and often *better* at routine work like summarization (big models overcomplicate); save strong models for architecture/design. Templates bind their own model/thinking; new templates should pick a fitting model on the current provider, or ask the user.
-3. **Parallelization** — call multiple independent runs in a single response so they execute in parallel.
+3. **Parallelization** — call multiple independent synchronous runs in a single response, or use `run_async` to continue main-session work while longer independent tasks run.
 
 Plus operational guidance: templates live in `.pi/prompts` (project-local + inherited from the parent project-type folder) — check both before assuming what's available — and keep each run task focused.
 
@@ -173,9 +204,9 @@ The set of *available* prompts is deliberately **not** listed statically (it var
 
 | Limit | Value | Behavior |
 |-------|-------|----------|
-| **Max depth** | 2 | Orchestrator → subagent → sub-subagent. At depth 2, `run` is not registered. |
-| **Max parallel** | 2 | Up to 2 subagent processes run concurrently (configurable via `maxParallel`). |
-| **No timeout** | ∞ | Subagents run until completion. No tool timeout kills them. |
+| **Max depth** | 2 | Orchestrator → subagent → sub-subagent. At depth 2, neither `run` nor `run_async` is registered. |
+| **Max parallel** | 2 | Up to 2 subagent processes run concurrently across both tools (configurable via `maxParallel`). |
+| **No extension-level timeout** | ∞ | The workspace tool does not time out a child; an inference provider may still time out one request. |
 
 ## Parallel execution
 
@@ -265,8 +296,24 @@ Then in the next response (after drafts complete):
 
 - **Only immediate parent** — the extension checks exactly one directory up. Deeper workspace hierarchies aren't supported.
 - **No progress streaming** — the orchestrator sees the final result, not live output from the subagent.
+- **Sampling is API-limited** — frontmatter sampling requires an `openai-completions` model; non-standard fields may be rejected by a particular provider.
 - **Provider extensions must be mapped** — if you use a custom provider that requires an extension, add it to the `PROVIDER_EXTENSIONS` map in `index.ts`.
-- **Depth 2 subagents can't call `run`** — by design. Sub-subagents are leaf nodes.
+- **Depth 2 subagents can't call `run` or `run_async`** — by design. Sub-subagents are leaf nodes.
+- **Async jobs are session-scoped** — `/reload` and session changes cancel them; no persistent job daemon.
+
+## Tests
+
+The async extension tests use a local fake child executable; they never contact a model provider. From this directory, point `PI_MONO` at a checked-out pi monorepo with installed dependencies:
+
+```bash
+(
+  if [ ! -e node_modules ] && [ ! -L node_modules ]; then
+    ln -s "$PI_MONO/node_modules" node_modules
+    trap 'rm node_modules' EXIT
+  fi
+  PI_EXECUTABLE="$(pwd)/test/fake-pi.cjs" bun test test/async.test.ts
+)
+```
 
 ## License
 
