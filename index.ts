@@ -11,6 +11,10 @@ import { dirname, join, resolve, basename, extname } from "node:path";
 import { homedir } from "node:os";
 import { randomUUID } from "node:crypto";
 import { parseTemplateSampling, registerSessionSampling, TEMPLATE_SAMPLING_ENV, type SamplingSettings } from "./sampling.ts";
+import { SubagentActivity } from "./activity.ts";
+import { SubagentViewer } from "./live-view.ts";
+import codexDiscovery from "./providers/openai-codex/index.ts";
+import qwenDiscovery from "./providers/qwen-token-plan/index.ts";
 
 // ── Types ──────────────────────────────────────────────────────────────
 
@@ -48,6 +52,8 @@ const THINKING_LEVELS = new Set<ThinkingLevel>([
 
 // Provider → extension path mapping for child processes that use --no-extensions
 const PROVIDER_EXTENSIONS: Record<string, string> = {
+  "openai-codex": join(EXT_DIR, "providers/openai-codex/index.ts"),
+  "qwen-token-plan": join(EXT_DIR, "providers/qwen-token-plan/index.ts"),
   lemonade: join(
     homedir(),
     ".pi/agent/git/github.com/lemonade-sdk/lemonade-pi-plugin/extensions/index.ts",
@@ -277,6 +283,7 @@ function runSubagent(
   cwd: string,
   depth: number,
   signal?: AbortSignal,
+  activity = new SubagentActivity(),
 ): Promise<{ stdout: string; stderr: string; exitCode: number; killed: boolean }> {
   return new Promise((resolve) => {
     const args: string[] = [
@@ -286,7 +293,8 @@ function runSubagent(
       "--system-prompt",
       promptBody,
       "--no-extensions",
-      "--print",
+      "--mode",
+      "json",
       task,
     ];
 
@@ -317,19 +325,18 @@ function runSubagent(
       detached: process.platform !== "win32",
     });
 
-    let stdout = "";
     let stderr = "";
     let killed = false;
     let closed = false;
     let spawnError: string | undefined;
     let killTimer: ReturnType<typeof setTimeout> | undefined;
 
-    child.stdout.on("data", (chunk: Buffer) => {
-      stdout += chunk.toString();
-    });
+    child.stdout.on("data", (chunk: Buffer) => activity.pushChunk(chunk));
 
     child.stderr.on("data", (chunk: Buffer) => {
-      stderr += chunk.toString();
+      const text = chunk.toString();
+      stderr += text;
+      activity.addDiagnostic(text);
     });
 
     const killProcess = (sig: NodeJS.Signals) => {
@@ -358,10 +365,13 @@ function runSubagent(
       closed = true;
       if (killTimer) clearTimeout(killTimer);
       signal?.removeEventListener("abort", abort);
+      activity.end();
+      const streamError = activity.errorText;
+      const exitCode = code ?? (killed ? 130 : 1);
       resolve({
-        stdout: stdout.trim(),
-        stderr: spawnError ?? stderr.trim(),
-        exitCode: code ?? (killed ? 130 : 1),
+        stdout: activity.finalText.trim(),
+        stderr: [spawnError ?? stderr.trim(), streamError].filter(Boolean).join("\n"),
+        exitCode: exitCode === 0 && streamError ? 1 : exitCode,
         killed,
       });
     });
@@ -374,6 +384,8 @@ function runSubagent(
 // ── Main Extension ─────────────────────────────────────────────────────
 
 export default function (pi: ExtensionAPI) {
+  codexDiscovery(pi);
+  qwenDiscovery(pi);
   registerSessionSampling(pi);
   const depth = parseInt(process.env.PI_SUBAGENT_DEPTH ?? "0", 10);
   const config = loadConfig();
@@ -491,6 +503,8 @@ export default function (pi: ExtensionAPI) {
     model: string;
     state: JobState;
     controller: AbortController;
+    activity: SubagentActivity;
+    startedAt: number;
     result?: string;
   };
   const jobs = new Map<string, Job>();
@@ -512,15 +526,55 @@ export default function (pi: ExtensionAPI) {
     sessionActive = false;
     sessionUI?.setStatus("workspace-subagents", undefined);
     sessionUI = undefined;
-    for (const job of jobs.values()) job.controller.abort();
+    for (const job of jobs.values()) {
+      job.activity.close();
+      job.controller.abort();
+    }
     jobs.clear();
   });
 
+  const parentStatus = () => {
+    const activeJobs = [...jobs.values()].filter(
+      (job) => job.state === "queued" || job.state === "running" || job.state === "cancelling",
+    );
+    const running = activeJobs.filter((job) => job.state !== "queued").length;
+    const queued = activeJobs.filter((job) => job.state === "queued").length;
+    return {
+      customType: "workspace-subagent-status",
+      content: activeJobs.length
+        ? `Workspace status (not user input): subagents running=${running} queued=${queued} [${activeJobs.map((job) => `${job.id}: ${job.prompt}`).join(", ")}].`
+        : "Workspace status (not user input): no active subagents.",
+      display: false,
+    };
+  };
+
+  // Native messages are persisted and only appended, never rewritten per request.
+  pi.on("before_agent_start", () => ({ message: parentStatus() }));
+  pi.on("turn_end", (event) => {
+    // Keep terminal assistants last: print mode reads its final response there.
+    if (event.outcome !== "completed" || !event.context.canContinue) return;
+    return { entries: [{ type: "custom_message", ...parentStatus() }] };
+  });
+
   pi.registerCommand("subagents", {
-    description: "List async subagents, show results, or cancel: /subagents [show|cancel] <id>",
+    description: "List async subagents, attach live view, show results, or cancel: /subagents [attach|show|cancel] <id>",
     handler: async (args, ctx) => {
       const command = args.trim();
-      if (command.startsWith("show ")) {
+      if (command.startsWith("attach ")) {
+        const id = command.slice("attach ".length).trim();
+        const job = jobs.get(id);
+        if (!job) {
+          ctx.ui.notify(`Unknown subagent job: ${id}`, "warning");
+        } else if (ctx.mode !== "tui") {
+          ctx.ui.notify("Live attachment requires the interactive TUI.", "warning");
+        } else {
+          await ctx.ui.custom<void>(
+            (tui, theme, keybindings, done) =>
+              new SubagentViewer(tui, theme, keybindings, () => done(), job.activity, job),
+            { overlay: true, overlayOptions: { width: "100%", maxHeight: "100%", anchor: "top-center" } },
+          );
+        }
+      } else if (command.startsWith("show ")) {
         const id = command.slice("show ".length).trim();
         const job = jobs.get(id);
         ctx.ui.notify(job?.result ?? `No result available for subagent ${id}`, job?.result ? "info" : "warning");
@@ -531,6 +585,7 @@ export default function (pi: ExtensionAPI) {
           ctx.ui.notify(`Unknown subagent job: ${id}`, "warning");
         } else if (job.state === "queued" || job.state === "running") {
           job.state = "cancelling";
+          job.activity.addStatus("Cancellation requested");
           job.controller.abort();
           updateStatus();
           ctx.ui.notify(`Cancellation requested for subagent ${id}`, "info");
@@ -538,7 +593,7 @@ export default function (pi: ExtensionAPI) {
           ctx.ui.notify(`Subagent ${id} is already ${job.state}`, "info");
         }
       } else if (command) {
-        ctx.ui.notify("Usage: /subagents [show <id> | cancel <id>]", "warning");
+        ctx.ui.notify("Usage: /subagents [attach <id> | show <id> | cancel <id>]", "warning");
       } else {
         ctx.ui.notify(
           jobs.size
@@ -681,7 +736,10 @@ export default function (pi: ExtensionAPI) {
         model: prepared.model,
         state: "queued",
         controller: new AbortController(),
+        activity: new SubagentActivity(),
+        startedAt: Date.now(),
       };
+      job.activity.addStatus("Queued");
       jobs.set(job.id, job);
       updateStatus();
 
@@ -692,6 +750,8 @@ export default function (pi: ExtensionAPI) {
           await semaphore.acquire(job.controller.signal);
           acquired = true;
           job.state = "running";
+          job.startedAt = Date.now();
+          job.activity.addStatus("Running");
           updateStatus();
           const result = await runSubagent(
             prepared.model,
@@ -702,6 +762,7 @@ export default function (pi: ExtensionAPI) {
             ctx.cwd,
             depth + 1,
             job.controller.signal,
+            job.activity,
           );
           if (job.controller.signal.aborted || result.killed) {
             job.state = "cancelled";
@@ -722,8 +783,12 @@ export default function (pi: ExtensionAPI) {
 
         if (!sessionActive) return;
         job.result = resultText;
+        job.activity.addStatus(`Job ${job.state}`);
         updateStatus();
         try {
+          // Idle completion bypasses before_agent_start; append status before waking it.
+          // While streaming, Pi defers this until the tool batch has finished.
+          pi.sendMessage(parentStatus(), { triggerTurn: false });
           pi.sendMessage(
             {
               customType: "workspace-subagent-result",
@@ -735,6 +800,7 @@ export default function (pi: ExtensionAPI) {
           );
         } catch (err) {
           job.state = "delivery_failed";
+          job.activity.addStatus("Result delivery failed");
           sessionUI?.notify(
             `Subagent ${job.id} finished, but result delivery failed: ${err instanceof Error ? err.message : String(err)}. Use /subagents show ${job.id}.`,
             "error",

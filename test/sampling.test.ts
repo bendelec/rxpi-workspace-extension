@@ -36,11 +36,15 @@ function setup(options: { entries?: Record<string, unknown>[]; sessionId?: strin
   const tools = new Map<string, Tool>();
   const messages: { content: string; details: { state: string } }[] = [];
   const notices: string[] = [];
+  const providers: string[] = [];
   const ctx = {
     cwd: dir,
     model: { provider: "mock", id: "test", api: "openai-completions" },
-    modelRegistry: { find: (provider: string, id: string) =>
-      provider === "mock" && id === "test" ? { provider, id, api: options.modelApi ?? "openai-completions" } : undefined },
+    modelRegistry: {
+      find: (provider: string, id: string) =>
+        provider === "mock" && id === "test" ? { provider, id, api: options.modelApi ?? "openai-completions" } : undefined,
+      refresh: async () => ({ errors: new Map() }),
+    },
     sessionManager: { getSessionId: () => options.sessionId ?? "session-one", getEntries: () => entries },
     thinkingLevel: "low",
     ui: { notify: (text: string) => notices.push(text), setStatus: () => {} },
@@ -49,9 +53,12 @@ function setup(options: { entries?: Record<string, unknown>[]; sessionId?: strin
     on: (name: string, handler: EventHandler) => events.set(name, [...(events.get(name) ?? []), handler]),
     getCommands: () => [{ source: "prompt", sourceInfo: { path: promptPath } }],
     registerTool: (tool: Tool & { name: string }) => tools.set(tool.name, tool),
+    registerProvider: ({ id }: { id: string }) => providers.push(id),
     registerCommand: (name: string, value: { handler: (args: string, ctx: unknown) => Promise<void> }) => commands.set(name, value.handler),
     appendEntry: (customType: string, data: Record<string, unknown>) => entries.push({ type: "custom", customType, data }),
-    sendMessage: (message: { content: string; details: { state: string } }) => messages.push(message),
+    sendMessage: (message: { customType?: string; content: string; details: { state: string } }) => {
+      if (message.customType !== "workspace-subagent-status") messages.push(message);
+    },
   } as unknown as ExtensionAPI;
   workspace(pi);
   const emit = async (name: string, event: { payload?: Record<string, unknown> } = {}) => {
@@ -67,7 +74,7 @@ function setup(options: { entries?: Record<string, unknown>[]; sessionId?: strin
     if (!tool) throw new Error(`Missing ${name}`);
     return tool.execute("call", { prompt: "draft", task }, new AbortController().signal, undefined, ctx);
   };
-  return { promptPath, log, entries, messages, notices, ctx, emit, invoke, command: (args: string) => commands.get("sampling")!(args, ctx) };
+  return { promptPath, log, entries, messages, notices, ctx, emit, invoke, providers, commands, command: (args: string) => commands.get("sampling")!(args, ctx) };
 }
 
 async function until(predicate: () => boolean, timeout = 2000): Promise<void> {
@@ -121,6 +128,21 @@ test("run and run_async pass per-template settings through the isolated child wi
   const log = readFileSync(h.log, "utf8");
   expect(log).toContain("sampling default (none) extensions=[] noExtensions=true");
   expect(log).not.toContain('sampling default {"temperature":0.4}');
+});
+
+test("workspace registers both discovery providers, and a child loads only its selected provider", async () => {
+  const h = setup();
+  expect(h.providers).toEqual(["openai-codex", "qwen-token-plan"]);
+  expect(h.commands.has("codex-models")).toBe(true);
+  expect(h.commands.has("qwen-models")).toBe(true);
+  for (const provider of h.providers) {
+    const session = setup(); // Workspace caches template model bindings on first invocation.
+    writeFileSync(session.promptPath, `---\nmodel: ${provider}/test\n---\nDraft $@\n`);
+    expect((await session.invoke("run", provider)).content[0].text).toBe(`result ${provider}`);
+    const childLine = readFileSync(session.log, "utf8").split("\n").find((line) => line.startsWith(`sampling ${provider} `));
+    const extension = join(import.meta.dir, "..", "providers", provider, "index.ts");
+    expect(childLine).toBe(`sampling ${provider} (none) extensions=${JSON.stringify([extension])} noExtensions=true`);
+  }
 });
 
 test("invalid or unsupported frontmatter fails before spawning a child", async () => {
