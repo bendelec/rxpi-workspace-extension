@@ -1,0 +1,41 @@
+import { builtinProviders } from "@earendil-works/pi-ai/providers/all";
+import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
+import { PROVIDER_ID } from "./metadata.ts";
+import { createCodexDiscoveryProvider } from "./provider.ts";
+
+export default function codexDiscovery(pi: ExtensionAPI) {
+  const base = builtinProviders().find((provider) => provider.id === PROVIDER_ID);
+  if (!base) throw new Error("This rxpi build has no OpenAI Codex provider");
+  const discovery = createCodexDiscoveryProvider(base);
+  pi.registerProvider(discovery.provider);
+  pi.on("session_start", async (_event, ctx) => {
+    if (process.env.PI_OFFLINE !== undefined) return;
+    const result = await ctx.modelRegistry.refresh({ providers: [PROVIDER_ID], signal: AbortSignal.timeout(15_000) });
+    const error = result.errors.get(PROVIDER_ID);
+    if (error) ctx.ui.notify(`Codex discovery failed; retaining known models: ${error.message}`, "warning");
+  });
+  pi.registerCommand("codex-models", {
+    description: "Inspect discovered Codex models; /codex-models refresh forces catalog refresh",
+    handler: async (args, ctx) => {
+      if (args.trim() && args.trim() !== "refresh") {
+        ctx.ui.notify("Usage: /codex-models [refresh]", "warning");
+        return;
+      }
+      if (args.trim() === "refresh") {
+        const result = await ctx.modelRegistry.refresh({ providers: [PROVIDER_ID], force: true });
+        const error = result.errors.get(PROVIDER_ID);
+        if (error) ctx.ui.notify(`Codex discovery failed; retaining known models: ${error.message}`, "warning");
+      }
+      const state = discovery.inspect();
+      const models = ctx.modelRegistry.getAll().filter((model) => model.provider === PROVIDER_ID);
+      ctx.ui.notify([
+        `Codex: ${models.length} models; checked ${state.checkedAt ? new Date(state.checkedAt).toISOString() : "not yet"}; catalog client ${state.clientVersion}`,
+        "Native context/efforts take precedence; models.json overrides remain final. No prompts/tools imported.",
+        "Unspecified output limits use known model values or provisional 65536 tokens. Unknown subscription prices display zero, not free quota.",
+        state.versionWarning,
+        ...models.map((model) => `${model.id}: context=${model.contextWindow}, output=${model.maxTokens}`),
+        ...[...state.unsupportedEfforts].map(([id, efforts]) => `${id}: unsupported reasoning choices omitted: ${efforts.join(", ")}`),
+      ].filter(Boolean).join("\n"), "info");
+    },
+  });
+}
