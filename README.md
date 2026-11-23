@@ -1,5 +1,17 @@
 # pi-workspace
 
+> ## Disclaimer: this is my private setup
+>
+> **I wrote this for my own machines.** It is shared as-is, mostly so I can move the same
+> extension between my notebooks. It is not a product, not a reference implementation, and I
+> have no expectation that it is useful to anybody else — it encodes my workspace layout, my
+> provider choices and my opinions about how subagents should behave.
+>
+> There is no support, no roadmap, no stability promise, and no guarantee that it keeps
+> working with future pi releases (it uses extension APIs that may change without notice).
+> If any of that bothers you, do not build on it. Contributions are unlikely to be merged.
+> Provided under the MIT license, see [LICENSE](LICENSE).
+
 Unified workspace orchestrator for [pi](https://github.com/earendil-works/pi-mono). Discovers prompts and SYSTEM.md from a parent workspace directory, and lets the orchestrator model dispatch tasks to subagents — each running with its own prompt and its own model.
 
 ## What problem this solves
