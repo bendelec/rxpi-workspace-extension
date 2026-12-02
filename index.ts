@@ -19,6 +19,7 @@ import qwenDiscovery from "./providers/qwen-token-plan/index.ts";
 // ── Types ──────────────────────────────────────────────────────────────
 
 type ThinkingLevel = "off" | "minimal" | "low" | "medium" | "high" | "xhigh" | "max";
+type ModelTier = "high" | "mid" | "low";
 
 interface PromptMeta {
   name: string; // e.g. "draft", "architecture"
@@ -26,6 +27,7 @@ interface PromptMeta {
   description?: string;
   argumentHint?: string;
   model?: string; // from frontmatter, e.g. "venice/glm-5.2"
+  tier?: string; // from frontmatter: high, mid, or low
   thinking?: ThinkingLevel; // optional frontmatter override
 }
 
@@ -224,6 +226,7 @@ function discoverPrompts(pi: ExtensionAPI): PromptMeta[] {
         description: meta.description,
         argumentHint: meta["argument-hint"],
         model: meta.model,
+        tier: meta.tier,
         thinking: meta.thinking as ThinkingLevel | undefined,
       });
     } catch {
@@ -243,13 +246,37 @@ function parseThinkingLevel(value: string | undefined, path: string): ThinkingLe
   throw new Error(`Invalid thinking level "${value}" in ${path}. Use: ${[...THINKING_LEVELS].join(", ")}.`);
 }
 
-function resolveModel(
+function parseModelTier(value: string | undefined, path: string): ModelTier | undefined {
+  if (value === undefined) return undefined;
+  const tier = value.replace(/\s+#.*$/, "").trim().toLowerCase();
+  if (tier === "high" || tier === "mid" || tier === "low") return tier;
+  throw new Error(`Invalid model tier "${value}" in ${path}. Use: high, mid, or low.`);
+}
+
+async function resolveModel(
   prompt: PromptMeta,
   config: WorkspaceConfig,
   parentModel: string | undefined,
-): string {
-  // 1. Prompt file frontmatter
+  ctx: ExtensionContext,
+): Promise<string> {
+  // Explicit model frontmatter overrides all other bindings, including tier.
   if (prompt.model) return prompt.model;
+
+  // A tier is intentionally resolved before config and parent-model fallbacks.
+  const tier = parseModelTier(prompt.tier, prompt.path);
+  if (tier) {
+    const resolver = (ctx as unknown as {
+      resolveModelTier?: (value: ModelTier) => { provider: string; id: string } | Promise<{ provider: string; id: string }>;
+    }).resolveModelTier;
+    if (typeof resolver !== "function") {
+      throw new Error("This Pi runtime does not support model tier profiles. Update Pi to a version with ExtensionContext.resolveModelTier().");
+    }
+    const model = await resolver.call(ctx, tier);
+    if (!model || typeof model.provider !== "string" || !model.provider || typeof model.id !== "string" || !model.id) {
+      throw new Error(`Could not resolve the ${tier} model tier to a provider and model ID.`);
+    }
+    return `${model.provider}/${model.id}`;
+  }
 
   // 2. config.json override
   if (config.models?.[prompt.name]) return config.models[prompt.name];
@@ -445,11 +472,11 @@ export default function (pi: ExtensionAPI) {
     promptBody: string;
     task: string;
   };
-  const prepareTask = (
+  const prepareTask = async (
     promptName: string,
     task: string,
     ctx: ExtensionContext,
-  ): { ok: true; prepared: PreparedTask } | { ok: false; error: string; code: string } => {
+  ): Promise<{ ok: true; prepared: PreparedTask } | { ok: false; error: string; code: string }> => {
     const prompts = getPrompts();
     const name = promptName.trim();
     const argument = task.trim();
@@ -465,9 +492,9 @@ export default function (pi: ExtensionAPI) {
     const parentModel = ctx.model ? `${ctx.model.provider}/${ctx.model.id}` : undefined;
     let model: string;
     try {
-      model = resolveModel(prompt, config, parentModel);
+      model = await resolveModel(prompt, config, parentModel, ctx);
     } catch (err) {
-      return { ok: false, error: `Error: ${err instanceof Error ? err.message : String(err)}`, code: "no_model" };
+      return { ok: false, error: `Error: ${err instanceof Error ? err.message : String(err)}`, code: prompt.tier !== undefined && !prompt.model ? "invalid_tier" : "no_model" };
     }
     let thinking: ThinkingLevel | undefined;
     try {
@@ -621,7 +648,7 @@ export default function (pi: ExtensionAPI) {
     ],
     parameters,
     async execute(_toolCallId, params, signal, onUpdate, ctx) {
-      const taskResult = prepareTask(params.prompt, params.task, ctx);
+      const taskResult = await prepareTask(params.prompt, params.task, ctx);
       if (!taskResult.ok) {
         return { content: [{ type: "text" as const, text: taskResult.error }], details: { error: taskResult.code } };
       }
@@ -723,7 +750,7 @@ export default function (pi: ExtensionAPI) {
     ],
     parameters,
     async execute(_toolCallId, params, _signal, _onUpdate, ctx) {
-      const taskResult = prepareTask(params.prompt, params.task, ctx);
+      const taskResult = await prepareTask(params.prompt, params.task, ctx);
       if (!taskResult.ok) {
         return { content: [{ type: "text" as const, text: taskResult.error }], details: { error: taskResult.code } };
       }

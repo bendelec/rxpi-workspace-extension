@@ -102,13 +102,15 @@ The extension only looks at the **immediate parent** directory — no tree walk.
 
 ### Prompt frontmatter
 
-Each prompt file declares its model in YAML frontmatter:
+Each prompt file can select its model directly or use a model tier profile:
 
 ```markdown
 ---
 description: Draft narrative prose from outline beats
 argument-hint: "[chapter or scene]"
-model: venice/zai-org-glm-5-2
+tier: high
+# Or bind a specific model directly; this takes precedence over tier:
+# model: venice/zai-org-glm-5-2
 thinking: low
 # Optional; each field applies only to this prompt's subagent:
 temperature: 0.9
@@ -150,11 +152,12 @@ Optional per-prompt model overrides (useful for A/B testing models without editi
 
 For each `run` or `run_async` call, the model is resolved in this order:
 
-1. **Prompt file frontmatter** — `model:` field in the YAML header
-2. **config.json** — `models` mapping
-3. **Inherit from parent** — uses the orchestrator's current model
+1. **Prompt file `model:`** — an explicit model always wins, including over any `tier:` value
+2. **Prompt file `tier:`** — `high`, `mid`, or `low` is resolved through the Pi runtime's model tier profile; an invalid or unavailable tier fails before the child starts
+3. **config.json** — `models` mapping, used only when the prompt has neither a model nor a tier
+4. **Inherit from parent** — uses the orchestrator's current model, only when no prompt model/tier or config override applies
 
-If none resolve, the tool returns an error.
+Tier profiles require a Pi runtime that exposes `ExtensionContext.resolveModelTier()`. A prompt without `tier:` remains compatible with older Pi versions; using a tier on an older runtime returns a clear upgrade error. The resolved provider and model ID are passed to the child as the canonical `provider/id` model reference. If no model binding resolves, the tool returns an error.
 
 ## The `run` tool
 

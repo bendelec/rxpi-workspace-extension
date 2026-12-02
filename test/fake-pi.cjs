@@ -6,6 +6,8 @@ const log = process.env.PI_WORKSPACE_TEST_LOG;
 const json = process.argv[process.argv.indexOf("--mode") + 1] === "json";
 const emit = (event) => process.stdout.write(`${JSON.stringify(event)}\n`);
 if (log) appendFileSync(log, `start ${task} ${process.pid}\n`);
+const modelIndex = process.argv.indexOf("--model");
+if (log) appendFileSync(log, `model ${task} ${modelIndex >= 0 ? process.argv[modelIndex + 1] : "(none)"}\n`);
 if (log) {
   const extensions = process.argv.flatMap((arg, index) => arg === "--extension" ? [process.argv[index + 1]] : []);
   appendFileSync(log, `sampling ${task} ${process.env.PI_WORKSPACE_TEMPLATE_SAMPLING ?? "(none)"} extensions=${JSON.stringify(extensions)} noExtensions=${process.argv.includes("--no-extensions")}\n`);

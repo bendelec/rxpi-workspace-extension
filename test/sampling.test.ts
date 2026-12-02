@@ -22,7 +22,12 @@ type ToolResult = { content: { type: string; text: string }[]; details?: { error
 type Tool = { execute: (id: string, params: { prompt: string; task: string }, signal: AbortSignal, onUpdate: undefined, ctx: unknown) => Promise<ToolResult> };
 type EventHandler = (event: { payload?: Record<string, unknown> }, ctx: unknown) => unknown;
 
-function setup(options: { entries?: Record<string, unknown>[]; sessionId?: string; modelApi?: string } = {}) {
+function setup(options: {
+  entries?: Record<string, unknown>[];
+  sessionId?: string;
+  modelApi?: string;
+  resolveModelTier?: (tier: "high" | "mid" | "low") => { provider: string; id: string } | Promise<{ provider: string; id: string }>;
+} = {}) {
   if (process.env.PI_EXECUTABLE !== fakePi) throw new Error(`Tests require PI_EXECUTABLE=${fakePi}; never spawn a real provider.`);
   const dir = mkdtempSync(join(tmpdir(), "pi-workspace-sampling-"));
   dirs.push(dir);
@@ -47,6 +52,7 @@ function setup(options: { entries?: Record<string, unknown>[]; sessionId?: strin
     },
     sessionManager: { getSessionId: () => options.sessionId ?? "session-one", getEntries: () => entries },
     thinkingLevel: "low",
+    ...(options.resolveModelTier ? { resolveModelTier: options.resolveModelTier } : {}),
     ui: { notify: (text: string) => notices.push(text), setStatus: () => {} },
   };
   const pi = {
@@ -143,6 +149,59 @@ test("workspace registers both discovery providers, and a child loads only its s
     const extension = join(import.meta.dir, "..", "providers", provider, "index.ts");
     expect(childLine).toBe(`sampling ${provider} (none) extensions=${JSON.stringify([extension])} noExtensions=true`);
   }
+});
+
+test("tiers resolve synchronously and asynchronously for both run modes and keep canonical model IDs", async () => {
+  const sync = setup({ resolveModelTier: (tier) => ({ provider: "tier-provider", id: `${tier}-sync` }) });
+  writeFileSync(sync.promptPath, `---\ntier: high\n---\nDraft $@\n`);
+  expect((await sync.invoke("run", "sync-tier")).content[0].text).toBe("result sync-tier");
+  expect(readFileSync(sync.log, "utf8")).toContain("model sync-tier tier-provider/high-sync");
+
+  const asynchronous = setup({ resolveModelTier: async (tier) => ({ provider: "tier-provider", id: `${tier}-async` }) });
+  writeFileSync(asynchronous.promptPath, `---\ntier: low\n---\nDraft $@\n`);
+  await asynchronous.emit("session_start");
+  const receipt = await asynchronous.invoke("run_async", "async-tier");
+  expect(receipt.details?.jobId).toBeTruthy();
+  await until(() => asynchronous.messages.length === 1);
+  expect(asynchronous.messages[0].details.state).toBe("completed");
+  expect(asynchronous.messages[0].content).toContain("result async-tier");
+  expect(readFileSync(asynchronous.log, "utf8")).toContain("model async-tier tier-provider/low-async");
+});
+
+test("explicit model bypasses invalid tier, while old runtimes fail only when a tier is used", async () => {
+  const oldRuntime = setup();
+  writeFileSync(oldRuntime.promptPath, `---\ntier: unknown\n---\nDraft $@\n`);
+  const invalid = await oldRuntime.invoke("run", "invalid-tier");
+  expect(invalid.details?.error).toBe("invalid_tier");
+  expect(invalid.content[0].text).toContain("Use: high, mid, or low");
+  expect(readFileSync(oldRuntime.log, "utf8")).toBe("");
+
+  const emptyTier = setup();
+  writeFileSync(emptyTier.promptPath, `---\ntier:\n---\nDraft $@\n`);
+  expect((await emptyTier.invoke("run", "empty-tier")).details?.error).toBe("invalid_tier");
+  expect(readFileSync(emptyTier.log, "utf8")).toBe("");
+
+  const explicit = setup();
+  writeFileSync(explicit.promptPath, `---\nmodel: mock/explicit\ntier: unknown\n---\nDraft $@\n`);
+  expect((await explicit.invoke("run", "explicit-model")).content[0].text).toBe("result explicit-model");
+
+  const noTierSupport = setup();
+  writeFileSync(noTierSupport.promptPath, `---\ntier: mid\n---\nDraft $@\n`);
+  const unsupported = await noTierSupport.invoke("run", "unsupported-tier");
+  expect(unsupported.details?.error).toBe("invalid_tier");
+  expect(unsupported.content[0].text).toContain("does not support model tier profiles");
+  expect(readFileSync(noTierSupport.log, "utf8")).toBe("");
+
+  const legacy = setup();
+  writeFileSync(legacy.promptPath, `---\n---\nDraft $@\n`);
+  expect((await legacy.invoke("run", "legacy-prompt")).content[0].text).toBe("result legacy-prompt");
+
+  const unavailable = setup({ resolveModelTier: () => { throw new Error("No high profile is configured"); } });
+  writeFileSync(unavailable.promptPath, `---\ntier: high\n---\nDraft $@\n`);
+  const result = await unavailable.invoke("run_async", "missing-profile");
+  expect(result.details?.error).toBe("invalid_tier");
+  expect(result.content[0].text).toContain("No high profile is configured");
+  expect(readFileSync(unavailable.log, "utf8")).toBe("");
 });
 
 test("invalid or unsupported frontmatter fails before spawning a child", async () => {
