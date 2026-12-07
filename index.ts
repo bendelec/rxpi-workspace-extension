@@ -15,6 +15,7 @@ import { SubagentActivity } from "./activity.ts";
 import { SubagentViewer } from "./live-view.ts";
 import codexDiscovery from "./providers/openai-codex/index.ts";
 import qwenDiscovery from "./providers/qwen-token-plan/index.ts";
+import veniceDiscovery from "./providers/venice/index.ts";
 
 // ── Types ──────────────────────────────────────────────────────────────
 
@@ -56,6 +57,7 @@ const THINKING_LEVELS = new Set<ThinkingLevel>([
 const PROVIDER_EXTENSIONS: Record<string, string> = {
   "openai-codex": join(EXT_DIR, "providers/openai-codex/index.ts"),
   "qwen-token-plan": join(EXT_DIR, "providers/qwen-token-plan/index.ts"),
+  venice: join(EXT_DIR, "providers/venice/index.ts"),
   lemonade: join(
     homedir(),
     ".pi/agent/git/github.com/lemonade-sdk/lemonade-pi-plugin/extensions/index.ts",
@@ -413,6 +415,7 @@ function runSubagent(
 export default function (pi: ExtensionAPI) {
   codexDiscovery(pi);
   qwenDiscovery(pi);
+  veniceDiscovery(pi);
   registerSessionSampling(pi);
   const depth = parseInt(process.env.PI_SUBAGENT_DEPTH ?? "0", 10);
   const config = loadConfig();

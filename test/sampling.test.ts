@@ -59,7 +59,8 @@ function setup(options: {
     on: (name: string, handler: EventHandler) => events.set(name, [...(events.get(name) ?? []), handler]),
     getCommands: () => [{ source: "prompt", sourceInfo: { path: promptPath } }],
     registerTool: (tool: Tool & { name: string }) => tools.set(tool.name, tool),
-    registerProvider: ({ id }: { id: string }) => providers.push(id),
+    registerProvider: (providerOrName: { id: string } | string) =>
+      providers.push(typeof providerOrName === "string" ? providerOrName : providerOrName.id),
     registerCommand: (name: string, value: { handler: (args: string, ctx: unknown) => Promise<void> }) => commands.set(name, value.handler),
     appendEntry: (customType: string, data: Record<string, unknown>) => entries.push({ type: "custom", customType, data }),
     sendMessage: (message: { customType?: string; content: string; details: { state: string } }) => {
@@ -136,11 +137,12 @@ test("run and run_async pass per-template settings through the isolated child wi
   expect(log).not.toContain('sampling default {"temperature":0.4}');
 });
 
-test("workspace registers both discovery providers, and a child loads only its selected provider", async () => {
+test("workspace registers all discovery providers, and a child loads only its selected provider", async () => {
   const h = setup();
-  expect(h.providers).toEqual(["openai-codex", "qwen-token-plan"]);
+  expect(h.providers).toEqual(["openai-codex", "qwen-token-plan", "venice"]);
   expect(h.commands.has("codex-models")).toBe(true);
   expect(h.commands.has("qwen-models")).toBe(true);
+  expect(h.commands.has("venice-models")).toBe(true);
   for (const provider of h.providers) {
     const session = setup(); // Workspace caches template model bindings on first invocation.
     writeFileSync(session.promptPath, `---\nmodel: ${provider}/test\n---\nDraft $@\n`);
