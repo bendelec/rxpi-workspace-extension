@@ -41,21 +41,6 @@ export function readSamplingSettings(value: unknown): SamplingSettings | undefin
   return settings;
 }
 
-/** Accept scalar numeric frontmatter; never silently ignore a misspelled or invalid value. */
-export function parseTemplateSampling(meta: Record<string, string>, path: string): SamplingSettings | undefined {
-  const settings: SamplingSettings = {};
-  for (const field of FIELDS) {
-    const raw = meta[field];
-    if (raw === undefined) continue;
-    const value = raw.replace(/\s+#.*$/, "").trim();
-    if (!/^[+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:e[+-]?\d+)?$/i.test(value) || !isValid(field, Number(value))) {
-      throw new Error(`Invalid ${field} "${raw}" in ${path}: expected ${range(field)}.`);
-    }
-    settings[field] = Number(value);
-  }
-  return FIELDS.some((field) => settings[field] !== undefined) ? settings : undefined;
-}
-
 /** Only the current model's ordinary OpenAI-compatible chat request is rewritten. */
 export function applySamplingPayload(
   payload: unknown,
